@@ -1,0 +1,30 @@
+name: "Dyad Relay"
+description: "Self-hosted encrypted relay for Dyad over Tailscale or LAN"
+version: "1.6.46"
+slug: "dyad_relay"
+init: false
+arch:
+  - aarch64
+  - amd64
+  - armv7
+ports:
+  8787/tcp: 8787
+ports_description:
+  8787/tcp: "Dyad Relay HTTP/WebSocket port"
+map:
+  - data:rw
+  - ssl:ro
+options:
+  port: 8787
+  public_base_url: "http://homeassistant.tailnet.ts.net:8787"
+  max_file_mb: 100
+  retention_days: 30
+  tls_cert: ""
+  tls_key: ""
+schema:
+  port: port
+  public_base_url: str
+  max_file_mb: int(1,5120)
+  retention_days: int(1,365)
+  tls_cert: str?
+  tls_key: str?
