@@ -146,7 +146,7 @@ function readBody(req, maxBytes = MAX_BLOB_BYTES + 1024) {
 }
 
 function canonical(id, ts, method, pathname, bodyHash) {
-  return Buffer.from(`${id}\n${ts}\n${method}\n${pathname}\n${bodyHash}`, "utf8");
+  return Buffer.from(`dyad-auth-v1\n${String(id).toLowerCase()}\n${ts}\n${String(method).toUpperCase()}\n${pathname}\n${bodyHash}`, "utf8");
 }
 
 function verifyEd25519(pubB64, sigB64, msg) {
@@ -308,7 +308,7 @@ async function handleRequest(req, res) {
     const hdrId = String(req.headers["x-dyad-id"] ?? "");
     const ts = Number(req.headers["x-dyad-timestamp"] ?? 0);
     const sig = String(req.headers["x-dyad-signature"] ?? "");
-    if (hdrId !== routingId || Math.abs(Date.now() - ts) > 5 * 60 * 1000) return fail(401, "unauthorized");
+    if (hdrId !== routingId || Math.abs(Date.now() - ts) > 5 * 60 * 1000) return fail(res, 401, "unauthorized");
     const bodyHash = crypto.createHash("sha256").update(bodyBuf).digest("hex");
     if (!verifyEd25519(authPublicKey, sig, canonical(routingId, ts, method, pathname, bodyHash))) {
       return fail(res, 401, "unauthorized");
@@ -592,12 +592,69 @@ const wss = new WebSocketServer({ noServer: true });
 server.on("upgrade", (req, socket, head) => {
   const url = new URL(req.url ?? "/", `http://${req.headers.host || "localhost"}`);
   if (url.pathname !== "/v1/ws") { socket.destroy(); return; }
-  const id = String(req.headers["x-dyad-id"] ?? url.searchParams.get("id") ?? "");
-  if (!/^[0-9a-f]{32}$/.test(id) || !state.devices[id]) { socket.destroy(); return; }
   wss.handleUpgrade(req, socket, head, (ws) => {
-    if (!sockets.has(id)) sockets.set(id, new Set());
-    sockets.get(id).add(ws);
-    ws.on("close", () => sockets.get(id)?.delete(ws));
+    let authedId = null;
+    // Allow legacy query/header pre-auth for simple clients
+    const preId = String(req.headers["x-dyad-id"] ?? url.searchParams.get("id") ?? "");
+    if (/^[0-9a-f]{32}$/.test(preId) && state.devices[preId]) {
+      authedId = preId;
+      if (!sockets.has(authedId)) sockets.set(authedId, new Set());
+      sockets.get(authedId).add(ws);
+    }
+    ws.on("message", (raw) => {
+      const text = raw.toString("utf8");
+      if (text === "ping") { try { ws.send("pong"); } catch {} return; }
+      let msg;
+      try { msg = JSON.parse(text); } catch { return; }
+      if (msg.type === "auth") {
+        const id = String(msg.routingId ?? "");
+        const ts = Number(msg.timestamp ?? 0);
+        const sig = String(msg.signature ?? "");
+        const dev = state.devices[id];
+        const emptyHash = crypto.createHash("sha256").update(Buffer.alloc(0)).digest("hex");
+        if (!dev || Math.abs(Date.now() - ts) > 5 * 60 * 1000 || !verifyEd25519(dev.pub, sig, canonical(id, ts, "WS", "/v1/ws", emptyHash))) {
+          try { ws.send(JSON.stringify({ type: "error", error: "Relay 401" })); } catch {}
+          ws.close(4001, "unauthorized");
+          return;
+        }
+        authedId = id;
+        if (!sockets.has(authedId)) sockets.set(authedId, new Set());
+        sockets.get(authedId).add(ws);
+        try { ws.send(JSON.stringify({ type: "authed" })); } catch {}
+        return;
+      }
+      if (!authedId) {
+        try { ws.send(JSON.stringify({ type: "error", error: "Relay 401" })); } catch {}
+        ws.close(4001, "unauthorized");
+        return;
+      }
+      if (msg.type === "sync") {
+        const messages = state.messages
+          .filter((m) => m.to === authedId)
+          .map((m) => ({ id: m.id, from: m.from, payload: m.payload, createdAt: m.createdAt }));
+        const receipts = state.receipts.filter((r) => r.to === authedId).map((r) => r.id);
+        try { ws.send(JSON.stringify({ type: "queued", messages, receipts })); } catch {}
+      } else if (msg.type === "send") {
+        const id = String(msg.id ?? "");
+        const to = String(msg.to ?? "");
+        const payload = String(msg.payload ?? "");
+        if (!id || !/^[0-9a-f]{32}$/.test(to) || !payload) return;
+        if (!state.messages.some((m) => m.id === id && m.to === to)) {
+          const now = Date.now();
+          state.messages.push({ id, to, from: authedId, payload, createdAt: now, expiresAt: now + RETAIN_MS });
+          saveState();
+        }
+        try { ws.send(JSON.stringify({ type: "sent", id })); } catch {}
+        const targetSet = sockets.get(to);
+        if (targetSet) {
+          const push = JSON.stringify({ type: "message", id, from: authedId, payload });
+          for (const peerWs of targetSet) {
+            if (peerWs.readyState === 1) { try { peerWs.send(push); } catch {} }
+          }
+        }
+      }
+    });
+    ws.on("close", () => { if (authedId) sockets.get(authedId)?.delete(ws); });
   });
 });
 
