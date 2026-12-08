@@ -9,6 +9,7 @@ export MAX_FILE_MB="$(jq -r '.max_file_mb // 100' "$OPTIONS" 2>/dev/null || echo
 export RETENTION_DAYS="$(jq -r '.retention_days // 30' "$OPTIONS" 2>/dev/null || echo 30)"
 export TLS_CERT="$(jq -r '.tls_cert // ""' "$OPTIONS" 2>/dev/null || echo "")"
 export TLS_KEY="$(jq -r '.tls_key // ""' "$OPTIONS" 2>/dev/null || echo "")"
+export INGRESS_PORT="8099"
 
-echo "Starting Dyad Relay on port ${PORT} (DATA_DIR=${DATA_DIR}, RETENTION_DAYS=${RETENTION_DAYS})"
+echo "Starting Dyad Relay on port ${PORT} (INGRESS_PORT=${INGRESS_PORT}, DATA_DIR=${DATA_DIR}, RETENTION_DAYS=${RETENTION_DAYS})"
 exec node /app/server.js

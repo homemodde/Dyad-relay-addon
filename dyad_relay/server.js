@@ -661,3 +661,220 @@ server.on("upgrade", (req, socket, head) => {
 server.listen(PORT, HOST, () => {
   console.log(`dyad-relay listening on ${TLS_CERT && TLS_KEY ? "https" : "http"}://${HOST}:${PORT} data=${DATA_DIR} retention=${RETENTION_DAYS}d maxFile=${MAX_FILE_MB}MB`);
 });
+
+// Optional Home Assistant Ingress admin listener (never exposed on main PORT)
+const INGRESS_PORT = Number(process.env.INGRESS_PORT ?? 0);
+const INGRESS_ALLOW_IP = process.env.INGRESS_ALLOW_IP ?? "172.30.32.2";
+
+function normalizeIp(addr) {
+  const s = String(addr ?? "");
+  return s.startsWith("::ffff:") ? s.slice(7) : s;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function formatBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatAge(ms) {
+  if (ms == null || ms < 0) return "none";
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return `${hrs}h ${mins % 60}m`;
+  return `${Math.floor(hrs / 24)}d ${hrs % 24}h`;
+}
+
+function diskUsage(dir) {
+  let count = 0;
+  let bytes = 0;
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      try {
+        const st = fs.statSync(path.join(dir, f));
+        if (st.isFile()) { count += 1; bytes += st.size; }
+      } catch {}
+    }
+  } catch {}
+  return { count, bytes };
+}
+
+function renderAdminHtml(notice = "") {
+  const now = Date.now();
+  const deviceIds = Object.keys(state.devices);
+  const perRecipient = new Map();
+  let oldestCreated = null;
+  for (const m of state.messages) {
+    const prefix = m.to.slice(0, 8);
+    perRecipient.set(prefix, (perRecipient.get(prefix) ?? 0) + 1);
+    if (oldestCreated == null || m.createdAt < oldestCreated) oldestCreated = m.createdAt;
+  }
+  const activeInvites = Object.values(state.invites).filter((i) => i.expiresAt > now).length;
+  const expiredInvites = Object.values(state.invites).length - activeInvites;
+  const blobDisk = diskUsage(BLOB_DIR);
+  const fileDisk = diskUsage(FILE_DIR);
+  const totalStorageBytes = blobDisk.bytes + fileDisk.bytes;
+  const recipientRows = [...perRecipient.entries()]
+    .map(([p, c]) => `<li><code>${escapeHtml(p)}…</code>: ${c} queued</li>`)
+    .join("") || "<li>No queued messages</li>";
+  const deviceRows = deviceIds
+    .map((id) => {
+      const prefix = id.slice(0, 8);
+      return `<li><code>${escapeHtml(prefix)}…</code> <form method="post" action="./action" style="display:inline" onsubmit="return confirm('Remove device ${escapeHtml(prefix)}…? The phone will re-register automatically.')"><input type="hidden" name="action" value="remove_device"><input type="hidden" name="id" value="${escapeHtml(id)}"><button type="submit">Remove</button></form></li>`;
+    })
+    .join("") || "<li>No registered devices</li>";
+  const noticeHtml = notice ? `<p class="note">${escapeHtml(notice)}</p>` : "";
+
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dyad Relay Admin</title><style>
+body{font-family:system-ui,sans-serif;background:#101410;color:#e7e1d5;max-width:44rem;margin:0 auto;padding:20px;line-height:1.45}
+h1,h2{color:#d7a15e} .card{background:#181e18;border:1px solid #2b342b;border-radius:10px;padding:14px 16px;margin:14px 0}
+.note{background:#233023;border-left:4px solid #7fb069;padding:10px 12px;border-radius:6px}
+button{background:#d7a15e;color:#101410;border:0;border-radius:6px;padding:7px 12px;font-weight:600;cursor:pointer;margin:4px 4px 4px 0}
+button.danger{background:#c95b48;color:#fff} input[type=number]{width:5rem;padding:5px;border-radius:5px;border:1px solid #3a463a;background:#101410;color:#e7e1d5}
+code{background:#222a22;padding:2px 5px;border-radius:4px}
+</style></head><body>
+<h1>Dyad Relay Admin</h1>
+${noticeHtml}
+<div class="card">
+<h2>Summary</h2>
+<ul>
+<li>Registered devices: <strong>${deviceIds.length}</strong></li>
+<li>Queued messages: <strong>${state.messages.length}</strong> (oldest age: <strong>${formatAge(oldestCreated == null ? null : now - oldestCreated)}</strong>)</li>
+<li>Pending receipts: <strong>${state.receipts.length}</strong></li>
+<li>Invites: <strong>${activeInvites}</strong> active, <strong>${expiredInvites}</strong> expired</li>
+<li>Blob/file storage: <strong>${blobDisk.count + fileDisk.count}</strong> files (${formatBytes(totalStorageBytes)})</li>
+</ul>
+<h3>Queued by recipient</h3>
+<ul>${recipientRows}</ul>
+</div>
+<div class="card">
+<h2>Maintenance</h2>
+<form method="post" action="./action" onsubmit="return confirm('Clear queued messages older than the specified hours?')">
+<input type="hidden" name="action" value="clear_older">
+<label>Older than <input type="number" name="hours" value="24" min="0" max="8760"> hours</label>
+<button type="submit">Clear stale messages</button>
+</form>
+<form method="post" action="./action" onsubmit="return confirm('Clear ALL queued messages and pending receipts?')">
+<input type="hidden" name="action" value="clear_all_messages">
+<button type="submit" class="danger">Clear ALL queued messages</button>
+</form>
+<form method="post" action="./action" onsubmit="return confirm('Clear expired invites and pairing entries?')">
+<input type="hidden" name="action" value="clear_expired_invites">
+<button type="submit">Clear expired invites</button>
+</form>
+<form method="post" action="./action" onsubmit="return confirm('Clear orphaned blob/file chunks on disk?')">
+<input type="hidden" name="action" value="clear_orphaned_blobs">
+<button type="submit">Clear orphaned file blobs</button>
+</form>
+<form method="post" action="./action" onsubmit="return confirm('Clear ALL queued messages, receipts, invites, pairing, and stored blobs/files?')">
+<input type="hidden" name="action" value="clear_all_state">
+<button type="submit" class="danger">Clear all queued state</button>
+</form>
+</div>
+<div class="card">
+<h2>Registered Devices</h2>
+<ul>${deviceRows}</ul>
+</div>
+<p><a href="./" style="color:#d7a15e">Refresh</a></p>
+</body></html>`;
+}
+
+function runAdminAction(action, params) {
+  const now = Date.now();
+  let removed = 0;
+  let notice = "";
+  if (action === "clear_older") {
+    const hours = Math.max(0, Number(params.get("hours") ?? 24));
+    const cutoff = now - hours * 3600 * 1000;
+    const before = state.messages.length;
+    state.messages = state.messages.filter((m) => m.createdAt >= cutoff);
+    removed = before - state.messages.length;
+    saveState();
+    notice = `Cleared ${removed} message(s) older than ${hours}h.`;
+  } else if (action === "clear_all_messages") {
+    removed = state.messages.length;
+    state.messages = [];
+    state.receipts = [];
+    saveState();
+    notice = `Cleared all ${removed} queued message(s) and pending receipts.`;
+  } else if (action === "clear_expired_invites") {
+    for (const [k, inv] of Object.entries(state.invites)) {
+      if (inv.expiresAt <= now) { delete state.invites[k]; removed += 1; }
+    }
+    for (const [k, p] of Object.entries(state.pairing)) {
+      if (p.expiresAt <= now) { delete state.pairing[k]; removed += 1; }
+    }
+    saveState();
+    notice = `Cleared ${removed} expired invite/pairing entry(ies).`;
+  } else if (action === "clear_orphaned_blobs") {
+    const validBlobs = new Set(Object.values(state.blobs).map((b) => `${b.id}_${b.idx}`));
+    const validFiles = new Set(Object.values(state.files).map((f) => `${f.fileId}_${f.idx}`));
+    for (const f of fs.readdirSync(BLOB_DIR)) {
+      if (!validBlobs.has(f)) { try { fs.unlinkSync(path.join(BLOB_DIR, f)); removed += 1; } catch {} }
+    }
+    for (const f of fs.readdirSync(FILE_DIR)) {
+      if (!validFiles.has(f)) { try { fs.unlinkSync(path.join(FILE_DIR, f)); removed += 1; } catch {} }
+    }
+    notice = `Cleared ${removed} orphaned blob/file chunk(s).`;
+  } else if (action === "clear_all_state") {
+    removed = state.messages.length;
+    state.messages = [];
+    state.receipts = [];
+    state.blobs = {};
+    state.files = {};
+    state.invites = {};
+    state.pairing = {};
+    state.sightings = [];
+    for (const dir of [BLOB_DIR, FILE_DIR]) {
+      for (const f of fs.readdirSync(dir)) { try { fs.unlinkSync(path.join(dir, f)); } catch {} }
+    }
+    saveState();
+    notice = `Cleared all queued state (${removed} message(s) and all blobs/files/invites).`;
+  } else if (action === "remove_device") {
+    const id = String(params.get("id") ?? "");
+    if (id && state.devices[id]) {
+      delete state.devices[id];
+      removed = 1;
+      saveState();
+      notice = `Removed device ${id.slice(0, 8)}….`;
+    } else {
+      notice = "Device not found.";
+    }
+  } else {
+    notice = "Unknown action.";
+  }
+  console.log(`admin action=${action} removed=${removed}`);
+  return notice;
+}
+
+if (INGRESS_PORT > 0) {
+  const ingressServer = http.createServer(async (req, res) => {
+    const remoteIp = normalizeIp(req.socket.remoteAddress);
+    if (remoteIp !== INGRESS_ALLOW_IP) {
+      res.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
+      return res.end("Forbidden: Home Assistant Ingress only");
+    }
+    const url = new URL(req.url ?? "/", "http://ingress.local");
+    if (req.method === "GET" && (url.pathname === "/" || url.pathname === "")) {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      return res.end(renderAdminHtml());
+    }
+    if (req.method === "POST" && url.pathname.endsWith("/action")) {
+      const bodyBuf = await readBody(req, 64 * 1024).catch(() => Buffer.alloc(0));
+      const params = new URLSearchParams(bodyBuf.toString("utf8"));
+      const notice = runAdminAction(String(params.get("action") ?? ""), params);
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      return res.end(renderAdminHtml(notice));
+    }
+    res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+    return res.end("Not found");
+  });
+  ingressServer.listen(INGRESS_PORT, "0.0.0.0", () => {
+    console.log(`dyad-relay ingress admin listening on http://0.0.0.0:${INGRESS_PORT} allow=${INGRESS_ALLOW_IP}`);
+  });
+}

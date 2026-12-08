@@ -22,4 +22,10 @@ Run a private, zero-knowledge Dyad relay on your Home Assistant host and reach i
 2. In Dyad, open **Settings > Server**.
 3. Choose **My server** (or **Both** for failover with the hosted relay).
 4. Enter your Tailscale relay URL (e.g. `http://homeassistant.<tailnet>.ts.net:8787` or `http://100.x.y.z:8787`).
-5. Tap **Test connection** and confirm it reports OK.
+5. Tap **Test connection** and confirm it reports **Registered OK**.
+
+## Admin Web UI (Home Assistant Ingress)
+
+- Click **Open Web UI** on the Dyad Relay add-on page (or enable **Show in sidebar** for the **Dyad Relay** panel).
+- The admin page is served on an internal Ingress port (`8099`) and only accepts requests from the Home Assistant Ingress proxy (`172.30.32.2`). It is never exposed on port `8787` or over Tailscale, so no extra password is required.
+- From the Web UI you can view queue/device/storage summaries (never message payloads or keys) and clear stale messages older than N hours, clear all queued messages, clear expired invites, clear orphaned file blobs, or remove a registered device (phones re-register automatically).
