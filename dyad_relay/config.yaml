@@ -1,6 +1,6 @@
 name: "Dyad Relay"
 description: "Self-hosted encrypted relay for Dyad over Tailscale or LAN"
-version: "1.6.48"
+version: "1.8.27"
 slug: "dyad_relay"
 init: false
 ingress: true

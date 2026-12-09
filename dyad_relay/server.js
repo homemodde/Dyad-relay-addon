@@ -38,6 +38,8 @@ function emptyState() {
     invites: {},       // token -> { token, kind, payload, expiresAt }
     sightings: [],     // { host, scanner, label, at, expiresAt }
     rate: {},          // key -> { windowStart, hits }
+    deliveryTokens: {}, // token -> { recipientId, createdAt }
+    blobCaps: {},      // id -> { capHash, recipientId, expiresAt }
   };
 }
 
@@ -58,14 +60,50 @@ function saveState() {
 
 const sockets = new Map(); // deviceId -> Set<ws>
 
-function wake(deviceId) {
+function pushTo(deviceId, obj) {
   const set = sockets.get(deviceId);
-  if (!set) return;
+  if (!set || set.size === 0) return false;
+  const payload = JSON.stringify(obj);
+  let sent = false;
   for (const ws of set) {
     if (ws.readyState === 1) {
-      try { ws.send(JSON.stringify({ type: "wake" })); } catch {}
+      try { ws.send(payload); sent = true; } catch {}
     }
   }
+  return sent;
+}
+
+function wake(deviceId) {
+  pushTo(deviceId, { type: "wake" });
+}
+
+function acknowledge(me, messages, blobs, receipts) {
+  const msgIds = new Set(Array.isArray(messages) ? messages.map(String) : []);
+  const blobIds = new Set(Array.isArray(blobs) ? blobs.map(String) : []);
+  const recIds = new Set(Array.isArray(receipts) ? receipts.map(String) : []);
+  const now = Date.now();
+  const remaining = [];
+  for (const m of state.messages) {
+    if (m.to === me && msgIds.has(m.id)) {
+      if (m.from !== "sealed") {
+        const pushed = pushTo(m.from, { type: "delivered", id: m.id });
+        if (!pushed) {
+          state.receipts.push({ id: m.id, to: m.from, expiresAt: now + RETAIN_MS });
+        }
+      }
+    } else {
+      remaining.push(m);
+    }
+  }
+  state.messages = remaining;
+  state.receipts = state.receipts.filter((r) => !(r.to === me && recIds.has(r.id)));
+  for (const [k, b] of Object.entries(state.blobs)) {
+    if (b.to === me && blobIds.has(b.id)) {
+      delete state.blobs[k];
+      try { fs.unlinkSync(path.join(BLOB_DIR, `${b.id}_${b.idx}`)); } catch {}
+    }
+  }
+  saveState();
 }
 
 function sweep(now = Date.now()) {
@@ -320,9 +358,168 @@ async function handleRequest(req, res) {
     return json(res, { ok: true });
   }
 
+  // POST /v1/sealed (anonymous Sealed Sender message submission, no X-Dyad-Id/Signature)
+  if (method === "POST" && pathname === "/v1/sealed") {
+    if (bodyBuf.length > MAX_MESSAGE_BYTES) return fail(res, 413, "too_large");
+    let parsed;
+    try { parsed = JSON.parse(bodyBuf.toString("utf8")); } catch { return fail(res, 400, "bad_json"); }
+    const id = String(parsed.id ?? "");
+    const token = String(parsed.token ?? "").toLowerCase();
+    const payload = String(parsed.payload ?? "");
+    if (!/^[A-Za-z0-9_-]{8,80}$/.test(id)) return fail(res, 400, "bad_id");
+    if (!/^[0-9a-f]{32}$/.test(token)) return fail(res, 400, "bad_token");
+    if (payload.length < 8 || payload.length > 80_000) return fail(res, 400, "bad_payload");
+    const entry = state.deliveryTokens[token];
+    if (!entry) return fail(res, 404, "not_found");
+    const to = entry.recipientId;
+    if (state.messages.some((m) => m.id === id)) return json(res, { ok: true });
+    if (!allowRate("sealed:" + token, 60, 60_000)) return fail(res, 429, "rate");
+    if (state.messages.filter((m) => m.to === to).length >= 1000) return fail(res, 429, "queue_full");
+    const now = Date.now();
+    state.messages.push({ id, to, from: "sealed", payload, createdAt: now, expiresAt: now + RETAIN_MS });
+    saveState();
+    pushTo(to, { type: "message", id, from: "sealed", payload, createdAt: now });
+    return json(res, { ok: true });
+  }
+
+  // PUT/GET /v1/sealed-blobs/:id/:index (anonymous token upload / capability download)
+  const sealedBlobMatch = pathname.match(/^\/v1\/sealed-blobs\/([A-Za-z0-9_-]{8,80})\/(\d+)$/);
+  if (sealedBlobMatch && method === "PUT") {
+    const blobId = sealedBlobMatch[1];
+    const index = Number(sealedBlobMatch[2]);
+    const token = String(req.headers["x-dyad-token"] ?? "").toLowerCase();
+    const cap = String(req.headers["x-dyad-cap"] ?? "").toLowerCase();
+    const chunks = Number(req.headers["x-dyad-chunks"] ?? 1);
+    const total = Number(req.headers["x-dyad-total"] ?? bodyBuf.length);
+    if (!/^[0-9a-f]{32}$/.test(token)) return fail(res, 400, "bad_token");
+    if (cap && !/^[0-9a-f]{32}$/.test(cap)) return fail(res, 400, "bad_cap");
+    if (!Number.isInteger(chunks) || chunks < 1 || chunks > 64) return fail(res, 400, "bad_chunk");
+    if (!Number.isInteger(index) || index < 0 || index >= chunks) return fail(res, 400, "bad_chunk");
+    if (!Number.isFinite(total) || total < 1 || total > MAX_BLOB_BYTES) return fail(res, 413, "too_large");
+    if (bodyBuf.length < 1 || bodyBuf.length > 256 * 1024) return fail(res, 413, "too_large");
+    const entry = state.deliveryTokens[token];
+    if (!entry) return fail(res, 404, "not_found");
+    if (!allowRate("sealed-blob:" + token, 240, 60_000)) return fail(res, 429, "rate");
+    const to = entry.recipientId;
+    const now = Date.now();
+    fs.writeFileSync(path.join(BLOB_DIR, `${blobId}_${index}`), bodyBuf);
+    state.blobs[`${blobId}:${index}`] = {
+      id: blobId, idx: index, totalChunks: chunks, totalSize: total, to, from: "sealed", size: bodyBuf.length, expiresAt: now + RETAIN_MS,
+    };
+    if (cap) {
+      const capHash = crypto.createHash("sha256").update(cap, "utf8").digest("hex");
+      state.blobCaps[blobId] = { capHash, recipientId: to, expiresAt: now + RETAIN_MS };
+    }
+    saveState();
+    return json(res, { ok: true });
+  }
+  if (sealedBlobMatch && method === "GET") {
+    const blobId = sealedBlobMatch[1];
+    const index = Number(sealedBlobMatch[2]);
+    const cap = String(req.headers["x-dyad-cap"] ?? "").toLowerCase();
+    if (!/^[0-9a-f]{32}$/.test(cap)) return fail(res, 401, "unauthorized");
+    const capEntry = state.blobCaps[blobId];
+    if (!capEntry) return fail(res, 404, "not_found");
+    const capHash = crypto.createHash("sha256").update(cap, "utf8").digest("hex");
+    if (capEntry.capHash !== capHash) return fail(res, 404, "not_found");
+    const b = state.blobs[`${blobId}:${index}`];
+    if (!b || b.to !== capEntry.recipientId) return fail(res, 404, "not_found");
+    const p = path.join(BLOB_DIR, `${blobId}_${index}`);
+    if (!fs.existsSync(p)) return fail(res, 404, "not_found");
+    const data = fs.readFileSync(p);
+    res.writeHead(200, {
+      "Content-Type": "application/octet-stream",
+      "X-Dyad-Chunks": String(b.totalChunks ?? 1),
+      "X-Dyad-Total": String(b.totalSize ?? data.length),
+    });
+    return res.end(data);
+  }
+
+  // POST /v1/sealed-files & PUT/GET /v1/sealed-files/:id/:index
+  if (method === "POST" && pathname === "/v1/sealed-files") {
+    let parsed;
+    try { parsed = JSON.parse(bodyBuf.toString("utf8")); } catch { return fail(res, 400, "bad_json"); }
+    const id = String(parsed.id ?? "");
+    const token = String(parsed.token ?? "").toLowerCase();
+    const cap = String(parsed.cap ?? "").toLowerCase();
+    const size = Number(parsed.size ?? 0);
+    const chunks = Number(parsed.chunks ?? 0);
+    if (!/^[A-Za-z0-9_-]{8,80}$/.test(id)) return fail(res, 400, "bad_id");
+    if (!/^[0-9a-f]{32}$/.test(token)) return fail(res, 400, "bad_token");
+    if (cap && !/^[0-9a-f]{32}$/.test(cap)) return fail(res, 400, "bad_cap");
+    if (!Number.isInteger(chunks) || chunks < 1 || chunks > 2000) return fail(res, 400, "bad_chunk");
+    if (!Number.isFinite(size) || size < 1 || size > MAX_FILE_BYTES) return fail(res, 409, "too_large");
+    const entry = state.deliveryTokens[token];
+    if (!entry) return fail(res, 404, "not_found");
+    if (!allowRate("sealed-file:" + token, 60, 60_000)) return fail(res, 429, "rate");
+    const to = entry.recipientId;
+    const now = Date.now();
+    const plan = [];
+    let remaining = size;
+    for (let i = 0; i < chunks; i++) {
+      const slice = Math.min(FILE_CHUNK_BYTES, remaining);
+      remaining -= slice;
+      state.files[`${id}:${i}`] = { fileId: id, idx: i, to, from: "sealed", size: slice, expiresAt: now + RETAIN_MS };
+      plan.push({ index: i, shard: "local" });
+    }
+    if (cap) {
+      const capHash = crypto.createHash("sha256").update(cap, "utf8").digest("hex");
+      state.blobCaps[id] = { capHash, recipientId: to, expiresAt: now + RETAIN_MS };
+    }
+    saveState();
+    return json(res, { ok: true, chunks: plan });
+  }
+  const sealedFileMatch = pathname.match(/^\/v1\/sealed-files\/([A-Za-z0-9_-]{8,80})\/(\d+)$/);
+  if (sealedFileMatch && method === "PUT") {
+    const fileId = sealedFileMatch[1];
+    const index = Number(sealedFileMatch[2]);
+    const token = String(req.headers["x-dyad-token"] ?? "").toLowerCase();
+    if (!/^[0-9a-f]{32}$/.test(token)) return fail(res, 400, "bad_token");
+    const entry = state.deliveryTokens[token];
+    if (!entry) return fail(res, 404, "not_found");
+    const f = state.files[`${fileId}:${index}`];
+    if (!f || f.from !== "sealed" || f.to !== entry.recipientId) return fail(res, 404, "not_found");
+    if (bodyBuf.length < 1 || bodyBuf.length > FILE_CHUNK_BYTES) return fail(res, 413, "too_large");
+    fs.writeFileSync(path.join(FILE_DIR, `${fileId}_${index}`), bodyBuf);
+    return json(res, { ok: true });
+  }
+  if (sealedFileMatch && method === "GET") {
+    const fileId = sealedFileMatch[1];
+    const index = Number(sealedFileMatch[2]);
+    const cap = String(req.headers["x-dyad-cap"] ?? "").toLowerCase();
+    if (!/^[0-9a-f]{32}$/.test(cap)) return fail(res, 401, "unauthorized");
+    const capEntry = state.blobCaps[fileId];
+    if (!capEntry) return fail(res, 404, "not_found");
+    const capHash = crypto.createHash("sha256").update(cap, "utf8").digest("hex");
+    if (capEntry.capHash !== capHash) return fail(res, 404, "not_found");
+    const f = state.files[`${fileId}:${index}`];
+    if (!f || f.to !== capEntry.recipientId) return fail(res, 404, "not_found");
+    const p = path.join(FILE_DIR, `${fileId}_${index}`);
+    if (!fs.existsSync(p)) return fail(res, 404, "not_found");
+    res.writeHead(200, { "Content-Type": "application/octet-stream" });
+    return res.end(fs.readFileSync(p));
+  }
+
   // All remaining /v1/* routes require authenticated device
   const me = authDevice(req, pathname, bodyBuf);
   if (!me) return fail(res, 401, "unauthorized");
+
+  // POST /v1/delivery-tokens (register unlinkable per-contact delivery tokens for Sealed Sender)
+  if (method === "POST" && pathname === "/v1/delivery-tokens") {
+    let parsed;
+    try { parsed = JSON.parse(bodyBuf.toString("utf8")); } catch { return fail(res, 400, "bad_json"); }
+    const tokens = (Array.isArray(parsed.tokens) ? parsed.tokens : [])
+      .map((t) => String(t).toLowerCase())
+      .filter((t) => /^[0-9a-f]{32}$/.test(t))
+      .slice(0, 64);
+    if (tokens.length === 0) return fail(res, 400, "bad_tokens");
+    const now = Date.now();
+    for (const token of tokens) {
+      state.deliveryTokens[token] = { recipientId: me, createdAt: now };
+    }
+    saveState();
+    return json(res, { ok: true, count: tokens.length });
+  }
 
   // POST /v1/pair
   if (method === "POST" && pathname === "/v1/pair") {
@@ -445,7 +642,7 @@ async function handleRequest(req, res) {
       state.messages.push({ id, to, from: me, payload, createdAt: now, expiresAt: now + RETAIN_MS });
       saveState();
     }
-    wake(to);
+    pushTo(to, { type: "message", id, from: me, payload });
     return json(res, { ok: true });
   }
 
@@ -453,28 +650,7 @@ async function handleRequest(req, res) {
   if (method === "POST" && pathname === "/v1/ack") {
     let parsed;
     try { parsed = JSON.parse(bodyBuf.toString("utf8")); } catch { return fail(res, 400, "bad_json"); }
-    const msgIds = new Set(Array.isArray(parsed.messages) ? parsed.messages.map(String) : []);
-    const blobIds = new Set(Array.isArray(parsed.blobs) ? parsed.blobs.map(String) : []);
-    const recIds = new Set(Array.isArray(parsed.receipts) ? parsed.receipts.map(String) : []);
-    const now = Date.now();
-    const remaining = [];
-    for (const m of state.messages) {
-      if (m.to === me && msgIds.has(m.id)) {
-        state.receipts.push({ id: m.id, to: m.from, expiresAt: now + RETAIN_MS });
-        wake(m.from);
-      } else {
-        remaining.push(m);
-      }
-    }
-    state.messages = remaining;
-    state.receipts = state.receipts.filter((r) => !(r.to === me && recIds.has(r.id)));
-    for (const [k, b] of Object.entries(state.blobs)) {
-      if (b.to === me && blobIds.has(b.id)) {
-        delete state.blobs[k];
-        try { fs.unlinkSync(path.join(BLOB_DIR, `${b.id}_${b.idx}`)); } catch {}
-      }
-    }
-    saveState();
+    acknowledge(me, parsed.messages, parsed.blobs, parsed.receipts);
     return json(res, { ok: true });
   }
 
@@ -645,13 +821,10 @@ server.on("upgrade", (req, socket, head) => {
           saveState();
         }
         try { ws.send(JSON.stringify({ type: "sent", id })); } catch {}
-        const targetSet = sockets.get(to);
-        if (targetSet) {
-          const push = JSON.stringify({ type: "message", id, from: authedId, payload });
-          for (const peerWs of targetSet) {
-            if (peerWs.readyState === 1) { try { peerWs.send(push); } catch {} }
-          }
-        }
+        pushTo(to, { type: "message", id, from: authedId, payload });
+      } else if (msg.type === "ack") {
+        acknowledge(authedId, msg.messages, msg.blobs, msg.receipts);
+        try { ws.send(JSON.stringify({ type: "acked" })); } catch {}
       }
     });
     ws.on("close", () => { if (authedId) sockets.get(authedId)?.delete(ws); });
